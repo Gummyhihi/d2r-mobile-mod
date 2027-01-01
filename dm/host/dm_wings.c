@@ -30,10 +30,21 @@
 //   v4: the client copy still did not show the lines (life 163 proved the
 //   stats apply, tooltip showed only the rolled affix), so the description
 //   builder evidently does not read custom stats off the item. The wing lines
-//   are now appended to the tooltip text itself at submission time
-//   (dm_wings_tooltip, called from dm_cursor.c dm_ui_tooltip_obs; the gate
-//   writes back x0-x8, regs[1] is the text). A one-time notice per run
-//   ("Wings v4: charm tier N ias M") proves the build and the client scan.
+//   are appended to the tooltip text itself at submission time.
+//   v5: still nothing on device, and the tooltip box was not docked to the
+//   side panel either, so it is unclear the OBS_TOOLTIP callback ran at all
+//   (or that the edited dm_cursor.c was in the build). dm_wings.c now
+//   registers its own OBS_TOOLTIP callback from the tick (wrapping the
+//   original dm_ui_tooltip_obs, so docking still runs; the v4 dm_cursor.c
+//   edit may stay or go, the append is idempotent), identifies the charm by
+//   recorded wing-charm ids (rescue/client scans) instead of only by the
+//   client unit lookup, tries both text slots (regs[1] / regs[5]), and
+//   posts a repeating diagnostic notice until a tooltip append succeeds:
+//   "Wings v5 t<tier> gate<0/1> tip<hit>/<calls> st<stage> <code>".
+//   Stage: 1 no cursor item, 2 hovered item is not cm3, 3 cm3 not
+//   recognised as a wing charm, 4 appended. If the product has no
+//   OBS_TOOLTIP gate (gate0), hovering the charm posts a one-line stat
+//   summary notice instead.
 //   Toggle: Custom page key "wings" (default on); DM_WINGS=0 forces off for tests.
 //   Notice: original system notice (dm_game_notice) with key dmWingsDrop.
 // No original save bytes are touched: the charm is a normal item the game saves itself.
@@ -123,6 +134,20 @@ static uint64_t client_find_item(uint32_t id) {   // same lookup as dm_world.c w
         (uint64_t)(uintptr_t)(B + DA(0x2d603a0) + 4 * 0x400), id & 0x7f, id, 4);
 }
 
+// Wing charm ids seen by the rescue/client scans, with their tier: the
+// tooltip identifies the hovered charm by id from this list.
+static struct { uint32_t id; uint8_t tier; } g_wing[64]; static int g_nwing;
+static void remember_wing(uint32_t id, int tier) {
+    if (!id || tier < 1 || tier > 5) return;
+    for (int i = 0; i < g_nwing; i++) if (g_wing[i].id == id) { g_wing[i].tier = (uint8_t)tier; return; }
+    if (g_nwing < (int)(sizeof g_wing / sizeof *g_wing)) { g_wing[g_nwing].id = id; g_wing[g_nwing].tier = (uint8_t)tier; g_nwing++; }
+}
+static int wing_tier_of(uint32_t id) {
+    for (int i = 0; i < g_nwing; i++) if (g_wing[i].id == id) return g_wing[i].tier;
+    return 0;
+}
+static int g_tip_calls, g_tip_hit, g_tip_stage; static char g_tip_code[8];
+
 // Tooltip lines for the wing stats, appended to the description text the
 // game submits (OBS_TOOLTIP gate, regs[1] = text; dm_cursor.c calls this
 // before its docking/measure pass so the box height includes the lines).
@@ -142,16 +167,40 @@ static const struct { int16_t stat; const char *fmt; } k_line[] = {
     {105, "%d%% Faster Cast Rate"},
 };
 void dm_wings_tooltip(const uint64_t *regs) {
-    if (!B || !regs[1]) return;
-    dm_cursor_item_info ci;
-    if (!dm_cursor_item(&ci) || strcmp(ci.code, "cm3")) return;
-    uint64_t cit = client_find_item(ci.id); if (!cit) return;
-    uint64_t d = rd(cit + 0x10); if (!d) return;
-    int ilvl = *(int32_t *)(uintptr_t)(d + 0x38);
-    if (*(int32_t *)(uintptr_t)d != 4 || ilvl < 91 || ilvl > 95) return;
-    int tier = ilvl - 90;
+    g_tip_calls++;
+    if (!regs) return;
+    // Text slot: regs[1] is the submitted text, regs[5] a second text;
+    // append to whichever carries the item description.
+    int slot = 1;
     const char *txt = (const char *)(uintptr_t)regs[1];
-    if (strstr(txt, "Wing Tier")) return;   // already appended this frame
+    if (!txt || (!strstr(txt, "Charm") && !strchr(txt, '\n'))) {
+        uint64_t p5 = regs[5];
+        if (p5 > 0x10000 && p5 < 0x800000000000ull) {
+            const char *t5 = (const char *)(uintptr_t)p5;
+            if (strstr(t5, "Charm") || strchr(t5, '\n')) { slot = 5; txt = t5; }
+        }
+    }
+    if (!txt) return;
+    if (strstr(txt, "Wing Tier")) { g_tip_stage = 4; return; }   // already appended
+    int tier = 0;
+    dm_cursor_item_info ci;
+    if (!dm_cursor_item(&ci)) {
+        g_tip_stage = 1;
+        if (g_nwing == 1 && strstr(txt, "Grand Charm")) tier = g_wing[0].tier;
+        if (!tier) return;
+    } else {
+        snprintf(g_tip_code, sizeof g_tip_code, "%s", ci.code);
+        if (strcmp(ci.code, "cm3")) { g_tip_stage = 2; return; }
+        tier = wing_tier_of(ci.id);
+        if (!tier && B) {
+            uint64_t cit = client_find_item(ci.id);
+            uint64_t d = cit ? rd(cit + 0x10) : 0;
+            int ilvl = d ? *(int32_t *)(uintptr_t)(d + 0x38) : 0;
+            if (d && *(int32_t *)(uintptr_t)d == 4 && ilvl >= 91 && ilvl <= 95) tier = ilvl - 90;
+        }
+        if (!tier && g_nwing == 1 && strstr(txt, "Grand Charm")) tier = g_wing[0].tier;
+        if (!tier) { g_tip_stage = 3; return; }
+    }
     static char buf[2048];
     int n = snprintf(buf, sizeof buf, "%s\n\xee\x81\xbe" "4Wing Tier %d", txt, tier);
     for (int i = 0; i < k_tier[tier].n && n > 0 && n < (int)sizeof buf - 96; i++) {
@@ -164,7 +213,19 @@ void dm_wings_tooltip(const uint64_t *regs) {
                 break;
             }
     }
-    if (n > 0 && n < (int)sizeof buf) ((uint64_t *)(uintptr_t)regs)[1] = (uint64_t)(uintptr_t)buf;
+    if (n > 0 && n < (int)sizeof buf) {
+        ((uint64_t *)(uintptr_t)regs)[slot] = (uint64_t)(uintptr_t)buf;
+        g_tip_hit++; g_tip_stage = 4;
+    }
+}
+// Own OBS_TOOLTIP callback, registered from the tick: append first, then
+// the original dm_cursor.c handler (docking + occupied-area note). If the
+// v4 dm_cursor.c edit is still in the build it calls dm_wings_tooltip
+// again inside dm_ui_tooltip_obs; the "Wing Tier" check makes that a no-op.
+static void wings_tip_obs(const uint64_t *regs) {
+    void dm_ui_tooltip_obs(const uint64_t *);
+    dm_wings_tooltip(regs);
+    dm_ui_tooltip_obs(regs);
 }
 
 static uint32_t g_rng;
@@ -214,6 +275,7 @@ static int drop_wing(uint64_t G, uint64_t player, uint64_t corpse, int tier) {
     LOG("wings: dropped tier %d charm id %u (quality %d ilvl %d)",
         tier, *(uint32_t *)(uintptr_t)(it + 8), d ? *(int32_t *)(uintptr_t)d : -1,
         d ? *(int32_t *)(uintptr_t)(d + 0x38) : -1);
+    remember_wing(*(uint32_t *)(uintptr_t)(it + 8), tier);
     stamp_wing(G, player, it, tier, "fresh drop");
     char line[160];
     snprintf(line, sizeof line, dm_str(B, "dmWingsDrop"), tier);
@@ -242,6 +304,7 @@ static void rescue_scan(uint64_t G, uint64_t player) {
         if ((int)*(uint32_t *)(uintptr_t)(it + 4) == cls && *(uint32_t *)(uintptr_t)(it + 0xc) == 0
             && *(int32_t *)(uintptr_t)d == 4 && ilvl >= 91 && ilvl <= 95) {
             int tier = ilvl - 90;
+            remember_wing(*(uint32_t *)(uintptr_t)(it + 8), tier);
             int want_ias = tier_stat(tier, 93);
             uint32_t id = *(uint32_t *)(uintptr_t)(it + 8);
             int done = 0; for (int i = 0; i < g_nfixed; i++) done |= g_fixed[i] == id;
@@ -260,14 +323,38 @@ static void rescue_scan(uint64_t G, uint64_t player) {
 // dm_pouch.c) that is a wing charm gets its client copy stamped if the IAS
 // marker is missing. Covers ground, inventory, cube and stash copies, and
 // re-stamps if an item update overwrote the copy after an earlier stamp.
-static int g_seen_notice;   // one diagnostic notice per run (v4 build/scan proof)
-static void client_seen(uint64_t u, int tier) {
-    if (g_seen_notice) return;
-    g_seen_notice = 1;
-    char line[96];
-    snprintf(line, sizeof line, "Wings v4: charm tier %d ias %d", tier, gs(u, 93));
+// Diagnostic notice (v5): posted from the tick until a tooltip append
+// succeeds, at most 4 times per run, ~15 s apart.
+static int g_diag_n; static uint32_t g_diag_at, g_first_t; static int g_tip_reg;
+static void wings_diag(uint32_t t) {
+    if (!g_first_t) g_first_t = t;
+    if (g_tip_hit || g_diag_n >= 4 || t - g_first_t < 25) return;
+    if (g_diag_n && t - g_diag_at < 375) return;
+    g_diag_n++; g_diag_at = t;
+    char line[128];
+    snprintf(line, sizeof line, "Wings v5 t%d gate%d tip%d/%d st%d %s",
+             g_nwing ? g_wing[0].tier : 0, gate_obs_present(OBS_TOOLTIP),
+             g_tip_hit, g_tip_calls, g_tip_stage, g_tip_code);
     dm_game_notice(B, line);
-    LOG("wings: %s (id %u)", line, *(uint32_t *)(uintptr_t)(u + 8));
+    LOG("wings: %s (known charms %d)", line, g_nwing);
+}
+// Fallback when the product has no OBS_TOOLTIP gate: hovering a wing
+// charm posts its stat summary as a notice, once per hover.
+static const char *k_summary[6] = { "",
+    "Wing Tier 1: +5 Str +5 Dex +10 Vit +30 Life, Res +5, IAS +5%",
+    "Wing Tier 2: +10 Str/Energy/Dex +15 Vit +50 Life +30 Mana +50 Def, Res +10, IAS +10%, Gold +10%",
+    "Wing Tier 3: +15 Str/Energy/Dex +20 Vit +80 Life +50 Mana +100 Def, Res +15, IAS/FRW/FCR +10/15/10%, ED +15%",
+    "Wing Tier 4: +20 Str/Energy/Dex +25 Vit +120 Life +80 Mana +200 Def, Res +20, IAS/FRW/FCR/FHR +15/20/15/15%, AR +200",
+    "Wing Tier 5: +25 Str/Energy/Dex +30 Vit +180 Life +120 Mana +300 Def, Res +25, IAS/FRW/FCR/FHR/FBR +25/20/20/20/20%, MF/Gold +40%, AR +300" };
+static uint32_t g_hover_id;
+static void wings_hover_fallback(void) {
+    if (gate_obs_present(OBS_TOOLTIP)) return;
+    dm_cursor_item_info ci;
+    int tier = dm_cursor_item(&ci) && !strcmp(ci.code, "cm3") ? wing_tier_of(ci.id) : 0;
+    if (!tier) { g_hover_id = 0; return; }
+    if (ci.id == g_hover_id) return;
+    g_hover_id = ci.id;
+    dm_game_notice(B, k_summary[tier]);
 }
 static void client_scan(uint64_t G) {
     int cls = cm3_cls(G); if (cls < 0) return;
@@ -281,7 +368,7 @@ static void client_scan(uint64_t G) {
             int ilvl = *(int32_t *)(uintptr_t)(d + 0x38);
             if (*(int32_t *)(uintptr_t)d != 4 || ilvl < 91 || ilvl > 95) continue;
             client_stamp_item(u, ilvl - 90, "client scan");
-            client_seen(u, ilvl - 90);
+            remember_wing(*(uint32_t *)(uintptr_t)(u + 8), ilvl - 90);
         }
     }
     // Same pass over the client player's own container list (inventory /
@@ -296,7 +383,7 @@ static void client_scan(uint64_t G) {
         if ((int)*(uint32_t *)(uintptr_t)(it + 4) == cls && *(int32_t *)(uintptr_t)d == 4
             && ilvl >= 91 && ilvl <= 95) {
             client_stamp_item(it, ilvl - 90, "client inventory");
-            client_seen(it, ilvl - 90);
+            remember_wing(*(uint32_t *)(uintptr_t)(it + 8), ilvl - 90);
         }
         it = next;
     }
@@ -305,12 +392,18 @@ static uint64_t g_G; static uint32_t g_last_t;
 
 void dm_wings_tick(uint64_t G, uint64_t player, uint8_t *main_base) {
     B = main_base; if (!G || !player || !B) return;
+    if (!g_tip_reg) {   // own tooltip callback (v5), before the toggle check
+        g_tip_reg = 1;
+        if (gate_obs_present(OBS_TOOLTIP)) gate_obs_set(OBS_TOOLTIP, wings_tip_obs);
+        LOG("wings: tooltip gate present %d", gate_obs_present(OBS_TOOLTIP));
+    }
     { const char *e = getenv("DM_WINGS"); if (e && e[0] == '0') return; }
     if (!dm_custom_get("wings")) return;
     uint32_t t = *(volatile uint32_t *)(uintptr_t)(G + 0x170);
-    if (G != g_G || t < g_last_t) { g_G = G; nE = 0; g_nfixed = 0; g_seen_notice = 0; }   // new run (same test as dm_kills)
+    if (G != g_G || t < g_last_t) { g_G = G; nE = 0; g_nfixed = 0; g_diag_n = 0; g_first_t = 0; g_hover_id = 0; }   // new run (same test as dm_kills)
     if (t % 25 == 0) rescue_scan(G, player);
-    if (t % 5 == 0) client_scan(G);
+    if (t % 5 == 0) { client_scan(G); wings_hover_fallback(); }
+    wings_diag(t);
     g_last_t = t;
     int diff = *(uint8_t *)(uintptr_t)(G + 0x104); if (diff > 2) return;
     for (int b = 0; b < 128; b++) for (uint64_t u = rd(G + 0x2230 + 1 * 0x400 + 8 * b); u; u = rd(u + 0x158)) {
