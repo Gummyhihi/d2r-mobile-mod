@@ -12,10 +12,28 @@
 //   are scanned for a wing charm (cm3, quality 4, ilvl 91..95) whose stats are
 //   missing; it is stamped once and force-broadcast by clearing the identified
 //   flag and re-identifying through 0x78acf0.
+//   v3: the identify broadcast does NOT carry the stamped stats to the client
+//   copy (measured: tier 1 charm gave +50 life in inventory, 163 -> 113 in the
+//   cube, yet the tooltip showed only the rolled affix). So the client copy is
+//   stamped too, the same way dm_world.c writes stat 72 to the client copy for
+//   durability: scan the client item table (main+0x2d603a0, type 4) every
+//   5 ticks and stamp any wing charm whose IAS (stat 93, which charms never
+//   roll) is below the tier value. Server tick and client frame run on the
+//   same thread (dm_potpick.c), so touching the client copy here is the same
+//   pattern the durability sync uses from the client pump. The server rescue
+//   check also switched to the IAS marker, so a high strength/life affix can
+//   no longer mask missing wing stats.
 //   Detection mirrors dm_kills.c: server monster table, seen alive first, mode 0/12
 //   on a later tick = died once. Boss-rush spawns and rift-swept units never drop.
 //   Rates (phase 1 test values): act boss 100%, super unique 20%.
 //   Tier: base by act (1,1,2,2,3) + difficulty (0/1/2), capped at 5.
+//   v4: the client copy still did not show the lines (life 163 proved the
+//   stats apply, tooltip showed only the rolled affix), so the description
+//   builder evidently does not read custom stats off the item. The wing lines
+//   are now appended to the tooltip text itself at submission time
+//   (dm_wings_tooltip, called from dm_cursor.c dm_ui_tooltip_obs; the gate
+//   writes back x0-x8, regs[1] is the text). A one-time notice per run
+//   ("Wings v4: charm tier N ias M") proves the build and the client scan.
 //   Toggle: Custom page key "wings" (default on); DM_WINGS=0 forces off for tests.
 //   Notice: original system notice (dm_game_notice) with key dmWingsDrop.
 // No original save bytes are touched: the charm is a normal item the game saves itself.
@@ -27,6 +45,7 @@
 #include "dm_i18n.h"
 #include "dm_rift.h"
 #include "dm_unit.h"
+#include "dm_cursor_item.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,6 +95,78 @@ static const struct { const wstat *s; int n; } k_tier[6] = {
     {0,0}, {k_t1,9}, {k_t2,13}, {k_t3,16}, {k_t4,18}, {k_t5,20}
 };
 
+static int tier_stat(int tier, int stat) {
+    for (int i = 0; i < k_tier[tier].n; i++) if (k_tier[tier].s[i].stat == stat) return k_tier[tier].s[i].val;
+    return 0;
+}
+static void stamp_stats(uint64_t it, int tier) {
+    for (int i = 0; i < k_tier[tier].n; i++) {
+        int st = k_tier[tier].s[i].stat;
+        ss(it, st, gsb(it, st) + k_tier[tier].s[i].val);
+    }
+}
+// Stamp the CLIENT copy of a wing charm (tooltip reads this copy). IAS is the
+// marker: a plain grand charm never rolls it, so below-tier IAS = wing stats
+// missing on this copy. No once-only guard: if a later item update overwrites
+// the client copy, the next scan sees the marker missing and stamps again;
+// if the stamp stuck, the marker is present and this is a no-op.
+static void client_stamp_item(uint64_t it, int tier, const char *why) {
+    int want = tier_stat(tier, 93);
+    if (!want || gs(it, 93) >= want) return;
+    stamp_stats(it, tier);
+    LOG("wings: client-stamped tier %d on charm id %u mode %u (%s), ias readback %d, str %d, life %d",
+        tier, *(uint32_t *)(uintptr_t)(it + 8), *(uint32_t *)(uintptr_t)(it + 0xc), why,
+        gs(it, 93), gs(it, 0), gs(it, 7) >> 8);
+}
+static uint64_t client_find_item(uint32_t id) {   // same lookup as dm_world.c w_find(4, id)
+    return ((uint64_t (*)(uint64_t, uint32_t, uint32_t, uint32_t))(B + DA(0x45f5f0)))(
+        (uint64_t)(uintptr_t)(B + DA(0x2d603a0) + 4 * 0x400), id & 0x7f, id, 4);
+}
+
+// Tooltip lines for the wing stats, appended to the description text the
+// game submits (OBS_TOOLTIP gate, regs[1] = text; dm_cursor.c calls this
+// before its docking/measure pass so the box height includes the lines).
+// The hovered item comes from dm_cursor_item (the game's own hover object);
+// the tier is read off the client copy, same identification as client_scan.
+static const struct { int16_t stat; const char *fmt; } k_line[] = {
+    {0, "+%d to Strength"}, {1, "+%d to Energy"}, {2, "+%d to Dexterity"},
+    {3, "+%d to Vitality"}, {7, "+%d to Life"}, {9, "+%d to Mana"},
+    {19, "+%d to Attack Rating"}, {25, "+%d%% Enhanced Damage"},
+    {31, "+%d Defense"},
+    {39, "Fire Resist +%d%%"}, {41, "Lightning Resist +%d%%"},
+    {43, "Cold Resist +%d%%"}, {45, "Poison Resist +%d%%"},
+    {78, "%d%% Better Chance of Getting Magic Items"},
+    {79, "%d%% Extra Gold from Monsters"},
+    {93, "%d%% Increased Attack Speed"}, {96, "%d%% Faster Run/Walk"},
+    {99, "%d%% Faster Hit Recovery"}, {102, "%d%% Faster Block Rate"},
+    {105, "%d%% Faster Cast Rate"},
+};
+void dm_wings_tooltip(const uint64_t *regs) {
+    if (!B || !regs[1]) return;
+    dm_cursor_item_info ci;
+    if (!dm_cursor_item(&ci) || strcmp(ci.code, "cm3")) return;
+    uint64_t cit = client_find_item(ci.id); if (!cit) return;
+    uint64_t d = rd(cit + 0x10); if (!d) return;
+    int ilvl = *(int32_t *)(uintptr_t)(d + 0x38);
+    if (*(int32_t *)(uintptr_t)d != 4 || ilvl < 91 || ilvl > 95) return;
+    int tier = ilvl - 90;
+    const char *txt = (const char *)(uintptr_t)regs[1];
+    if (strstr(txt, "Wing Tier")) return;   // already appended this frame
+    static char buf[2048];
+    int n = snprintf(buf, sizeof buf, "%s\n\xee\x81\xbe" "4Wing Tier %d", txt, tier);
+    for (int i = 0; i < k_tier[tier].n && n > 0 && n < (int)sizeof buf - 96; i++) {
+        int st = k_tier[tier].s[i].stat, v = k_tier[tier].s[i].val;
+        if (st == 7 || st == 9) v >>= 8;   // life/mana fixed point
+        for (unsigned j = 0; j < sizeof k_line / sizeof *k_line; j++)
+            if (k_line[j].stat == st) {
+                n += snprintf(buf + n, sizeof buf - n, "\n\xee\x81\xbe" "3");
+                n += snprintf(buf + n, sizeof buf - n, k_line[j].fmt, v);
+                break;
+            }
+    }
+    if (n > 0 && n < (int)sizeof buf) ((uint64_t *)(uintptr_t)regs)[1] = (uint64_t)(uintptr_t)buf;
+}
+
 static uint32_t g_rng;
 static int rnd100(void) {
     if (!g_rng) g_rng = (uint32_t)time(NULL) ^ 0x9e3779b9u;
@@ -88,15 +179,14 @@ static int rnd100(void) {
 // 0x78acf0(game, player, item), which sets the flag and broadcasts the item
 // update itself (same path as free identify in diag.c; no position check).
 static void stamp_wing(uint64_t G, uint64_t player, uint64_t it, int tier, const char *why) {
-    for (int i = 0; i < k_tier[tier].n; i++) {
-        int st = k_tier[tier].s[i].stat;
-        ss(it, st, gsb(it, st) + k_tier[tier].s[i].val);
-    }
+    stamp_stats(it, tier);
     uint64_t d = rd(it + 0x10);
     if (d) *(uint32_t *)(uintptr_t)(d + 0x18) &= ~0x10u;   // force re-identify broadcast
     int r = ((int (*)(uint64_t, uint64_t, uint64_t))(B + DA(0x78acf0)))(G, player, it);
     LOG("wings: stamped tier %d on charm id %u (%s), identify -> %d, str readback %d, life readback %d",
         tier, *(uint32_t *)(uintptr_t)(it + 8), why, r, gs(it, 0), gs(it, 7) >> 8);
+    uint64_t cit = client_find_item(*(uint32_t *)(uintptr_t)(it + 8));
+    if (cit) client_stamp_item(cit, tier, why);   // may not exist yet on a fresh drop; client_scan catches it
 }
 
 // Spawn the charm next to the corpse and stamp the tier stats on it.
@@ -139,8 +229,8 @@ static uint32_t g_fixed[64]; static int g_nfixed;   // charm ids already rescue-
 // scan the player's own items (container [player+0x90], magic 0x01020304, first
 // item +0x10, next = item data +0xb0; mode 0 = stored, page data+0x55:
 // 0 inventory / 3 cube / 4 stash -- same layout as dm_runeword.c). A wing charm
-// is cm3 + quality 4 + ilvl 91..95. If its strength/life totals are below the
-// tier values, the wing stats are missing: stamp once per item id per run.
+// is cm3 + quality 4 + ilvl 91..95. If its IAS total is below the tier value
+// (charms never roll IAS), the wing stats are missing: stamp once per id.
 static void rescue_scan(uint64_t G, uint64_t player) {
     int cls = cm3_cls(G); if (cls < 0) return;
     uint64_t inv = rd(player + 0x90);
@@ -152,17 +242,61 @@ static void rescue_scan(uint64_t G, uint64_t player) {
         if ((int)*(uint32_t *)(uintptr_t)(it + 4) == cls && *(uint32_t *)(uintptr_t)(it + 0xc) == 0
             && *(int32_t *)(uintptr_t)d == 4 && ilvl >= 91 && ilvl <= 95) {
             int tier = ilvl - 90;
-            int want_str = k_tier[tier].s[0].val;                 // first entry is strength
-            int want_life = 0;
-            for (int i = 0; i < k_tier[tier].n; i++) if (k_tier[tier].s[i].stat == 7) want_life = k_tier[tier].s[i].val;
+            int want_ias = tier_stat(tier, 93);
             uint32_t id = *(uint32_t *)(uintptr_t)(it + 8);
             int done = 0; for (int i = 0; i < g_nfixed; i++) done |= g_fixed[i] == id;
-            if (!done && (gs(it, 0) < want_str || gs(it, 7) < want_life)) {
+            if (!done && gs(it, 93) < want_ias) {
                 if (g_nfixed < (int)(sizeof g_fixed / sizeof *g_fixed)) g_fixed[g_nfixed++] = id;
-                LOG("wings: rescue charm id %u tier %d page %u (str %d want %d, life %d want %d)",
-                    id, tier, *(uint8_t *)(uintptr_t)(d + 0x55), gs(it, 0), want_str, gs(it, 7) >> 8, want_life >> 8);
+                LOG("wings: rescue charm id %u tier %d page %u (ias %d want %d, str %d, life %d)",
+                    id, tier, *(uint8_t *)(uintptr_t)(d + 0x55), gs(it, 93), want_ias, gs(it, 0), gs(it, 7) >> 8);
                 stamp_wing(G, player, it, tier, "rescue");
             }
+        }
+        it = next;
+    }
+}
+// Client-copy pass: every client item unit (type 4 buckets at
+// main+0x2d603a0 + 4*0x400, next = unit+0x158, same walk as dm_world.c /
+// dm_pouch.c) that is a wing charm gets its client copy stamped if the IAS
+// marker is missing. Covers ground, inventory, cube and stash copies, and
+// re-stamps if an item update overwrote the copy after an earlier stamp.
+static int g_seen_notice;   // one diagnostic notice per run (v4 build/scan proof)
+static void client_seen(uint64_t u, int tier) {
+    if (g_seen_notice) return;
+    g_seen_notice = 1;
+    char line[96];
+    snprintf(line, sizeof line, "Wings v4: charm tier %d ias %d", tier, gs(u, 93));
+    dm_game_notice(B, line);
+    LOG("wings: %s (id %u)", line, *(uint32_t *)(uintptr_t)(u + 8));
+}
+static void client_scan(uint64_t G) {
+    int cls = cm3_cls(G); if (cls < 0) return;
+    for (int b = 0; b < 128; b++) {
+        int guard = 0;
+        for (uint64_t u = rd((uint64_t)(uintptr_t)(B + DA(0x2d603a0) + 4 * 0x400 + 8 * b));
+             u && guard < 4096; u = rd(u + 0x158), guard++) {
+            if (*(uint32_t *)(uintptr_t)u != 4) continue;
+            if ((int)*(uint32_t *)(uintptr_t)(u + 4) != cls) continue;
+            uint64_t d = rd(u + 0x10); if (!d) continue;
+            int ilvl = *(int32_t *)(uintptr_t)(d + 0x38);
+            if (*(int32_t *)(uintptr_t)d != 4 || ilvl < 91 || ilvl > 95) continue;
+            client_stamp_item(u, ilvl - 90, "client scan");
+            client_seen(u, ilvl - 90);
+        }
+    }
+    // Same pass over the client player's own container list (inventory /
+    // cube / stash), in case a stored copy is not in the unit table above.
+    uint64_t pl = ((uint64_t (*)(uint32_t))(B + DA(0x45f9d0)))(*(uint32_t *)(B + DA(0x2d20e4c)));
+    uint64_t inv = pl ? rd(pl + 0x90) : 0;
+    if (!inv || *(uint32_t *)(uintptr_t)inv != 0x01020304u) return;
+    for (uint64_t it = rd(inv + 0x10), k = 0; it && k < 1024; k++) {
+        uint64_t d = rd(it + 0x10); if (!d) break;
+        uint64_t next = rd(d + 0xb0);
+        int ilvl = *(int32_t *)(uintptr_t)(d + 0x38);
+        if ((int)*(uint32_t *)(uintptr_t)(it + 4) == cls && *(int32_t *)(uintptr_t)d == 4
+            && ilvl >= 91 && ilvl <= 95) {
+            client_stamp_item(it, ilvl - 90, "client inventory");
+            client_seen(it, ilvl - 90);
         }
         it = next;
     }
@@ -174,8 +308,9 @@ void dm_wings_tick(uint64_t G, uint64_t player, uint8_t *main_base) {
     { const char *e = getenv("DM_WINGS"); if (e && e[0] == '0') return; }
     if (!dm_custom_get("wings")) return;
     uint32_t t = *(volatile uint32_t *)(uintptr_t)(G + 0x170);
-    if (G != g_G || t < g_last_t) { g_G = G; nE = 0; g_nfixed = 0; }   // new run (same test as dm_kills)
+    if (G != g_G || t < g_last_t) { g_G = G; nE = 0; g_nfixed = 0; g_seen_notice = 0; }   // new run (same test as dm_kills)
     if (t % 25 == 0) rescue_scan(G, player);
+    if (t % 5 == 0) client_scan(G);
     g_last_t = t;
     int diff = *(uint8_t *)(uintptr_t)(G + 0x104); if (diff > 2) return;
     for (int b = 0; b < 128; b++) for (uint64_t u = rd(G + 0x2230 + 1 * 0x400 + 8 * b); u; u = rd(u + 0x158)) {

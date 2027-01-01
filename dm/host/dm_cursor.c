@@ -2892,7 +2892,7 @@ static void tip_note(const uint64_t *regs) {
     g_tip_box[0] = cx - hw; g_tip_box[1] = y0; g_tip_box[2] = cx + hw; g_tip_box[3] = y0 + bh; atomic_store(&g_tip_fr, dm_guest_frame());
 }
 static void tip_dock(const uint64_t *regs);
-void dm_ui_tooltip_obs(const uint64_t *regs) { tip_dock(regs); tip_note(regs); }   // 先按触屏规则改停靠目标，再按最终目标记占位 | First change the dock target by touch rules, then record the occupied area by the final target
+void dm_ui_tooltip_obs(const uint64_t *regs) { void dm_wings_tooltip(const uint64_t *); dm_wings_tooltip(regs); tip_dock(regs); tip_note(regs); }   // wings: append wing stat lines to a wing charm tooltip (dm_wings.c) before docking/measuring   // 先按触屏规则改停靠目标，再按最终目标记占位 | First change the dock target by touch rules, then record the occupied area by the final target
 static void tip_dock(const uint64_t *regs) {
     static int force = -2; if (force == -2) { const char *e = getenv("DM_TEST_TIPDOCK"); force = e ? atoi(e) : -1; }
     if (force == 0 || (force < 0 && !ui_touch_mode())) return;
