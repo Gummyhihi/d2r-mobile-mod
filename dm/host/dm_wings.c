@@ -45,6 +45,15 @@
 //   recognised as a wing charm, 4 appended. If the product has no
 //   OBS_TOOLTIP gate (gate0), hovering the charm posts a one-line stat
 //   summary notice instead.
+//   v6: tooltip lines show, but the character page only moved for life
+//   (113 <-> 163 cube/inventory; Str/Dex/Vit/resists unchanged). Either
+//   the player's totals snapshot the item stats at move time and never
+//   re-merge the stamped entries, or the server totals have them and the
+//   client display does not. Every 25 ticks the tick now rewrites the
+//   player's base Strength entry with its own value on both the server
+//   and client player, which runs the original totals recompute
+//   (0x5bc1f0 -> 0x5bbcd0), and the diagnostic notice reports server /
+//   client totals: "Wings v6 S<srv>/<cli> D.. V.. F.. L<client life>".
 //   Toggle: Custom page key "wings" (default on); DM_WINGS=0 forces off for tests.
 //   Notice: original system notice (dm_game_notice) with key dmWingsDrop.
 // No original save bytes are touched: the charm is a normal item the game saves itself.
@@ -326,17 +335,33 @@ static void rescue_scan(uint64_t G, uint64_t player) {
 // Diagnostic notice (v5): posted from the tick until a tooltip append
 // succeeds, at most 4 times per run, ~15 s apart.
 static int g_diag_n; static uint32_t g_diag_at, g_first_t; static int g_tip_reg;
+static uint64_t g_player;
+static uint64_t cli_player(void) {
+    return ((uint64_t (*)(uint32_t))(B + DA(0x45f9d0)))(*(uint32_t *)(B + DA(0x2d20e4c)));
+}
+// Force the original totals recompute on a unit by rewriting its base
+// Strength entry with its own value (0x5bc1f0 recomputes totals after
+// the write). Guarded: only when a sane base entry is readable.
+static void refresh_totals(uint64_t u) {
+    if (!u) return;
+    int base = gsb(u, 0);
+    if (base > 0 && base < 10000) ss(u, 0, base);
+}
 static void wings_diag(uint32_t t) {
     if (!g_first_t) g_first_t = t;
-    if (g_tip_hit || g_diag_n >= 4 || t - g_first_t < 25) return;
+    if (g_diag_n >= 8 || t - g_first_t < 25) return;
     if (g_diag_n && t - g_diag_at < 375) return;
     g_diag_n++; g_diag_at = t;
-    char line[128];
-    snprintf(line, sizeof line, "Wings v5 t%d gate%d tip%d/%d st%d %s",
-             g_nwing ? g_wing[0].tier : 0, gate_obs_present(OBS_TOOLTIP),
-             g_tip_hit, g_tip_calls, g_tip_stage, g_tip_code);
+    uint64_t cp = cli_player();
+    char line[160];
+    snprintf(line, sizeof line, "Wings v6 S%d/%d D%d/%d V%d/%d F%d/%d L%d",
+             g_player ? gs(g_player, 0) : -1, cp ? gs(cp, 0) : -1,
+             g_player ? gs(g_player, 2) : -1, cp ? gs(cp, 2) : -1,
+             g_player ? gs(g_player, 3) : -1, cp ? gs(cp, 3) : -1,
+             g_player ? gs(g_player, 39) : -1, cp ? gs(cp, 39) : -1,
+             cp ? gs(cp, 7) >> 8 : -1);
     dm_game_notice(B, line);
-    LOG("wings: %s (known charms %d)", line, g_nwing);
+    LOG("wings: %s (known charms %d, tip %d/%d st%d)", line, g_nwing, g_tip_hit, g_tip_calls, g_tip_stage);
 }
 // Fallback when the product has no OBS_TOOLTIP gate: hovering a wing
 // charm posts its stat summary as a notice, once per hover.
@@ -373,7 +398,7 @@ static void client_scan(uint64_t G) {
     }
     // Same pass over the client player's own container list (inventory /
     // cube / stash), in case a stored copy is not in the unit table above.
-    uint64_t pl = ((uint64_t (*)(uint32_t))(B + DA(0x45f9d0)))(*(uint32_t *)(B + DA(0x2d20e4c)));
+    uint64_t pl = cli_player();
     uint64_t inv = pl ? rd(pl + 0x90) : 0;
     if (!inv || *(uint32_t *)(uintptr_t)inv != 0x01020304u) return;
     for (uint64_t it = rd(inv + 0x10), k = 0; it && k < 1024; k++) {
@@ -401,7 +426,8 @@ void dm_wings_tick(uint64_t G, uint64_t player, uint8_t *main_base) {
     if (!dm_custom_get("wings")) return;
     uint32_t t = *(volatile uint32_t *)(uintptr_t)(G + 0x170);
     if (G != g_G || t < g_last_t) { g_G = G; nE = 0; g_nfixed = 0; g_diag_n = 0; g_first_t = 0; g_hover_id = 0; }   // new run (same test as dm_kills)
-    if (t % 25 == 0) rescue_scan(G, player);
+    g_player = player;
+    if (t % 25 == 0) { rescue_scan(G, player); if (g_nwing) { refresh_totals(player); refresh_totals(cli_player()); } }
     if (t % 5 == 0) { client_scan(G); wings_hover_fallback(); }
     wings_diag(t);
     g_last_t = t;
