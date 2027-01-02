@@ -66,6 +66,13 @@
 //   back out. Client base entries are never saved. Tooltip lines are
 //   also appended in reverse now: the widget draws the appended block
 //   bottom-up, so this displays Wing Tier first.
+//   v8: visible wings. The tick publishes dm_wing_view (active tier = highest
+//   wing charm in the inventory proper, mode 0 / page 0, so cube/stash/belt
+//   do not count; client player feet/head projected with the game's own
+//   main+0x90d110, the same projection dm_world.c uses for map goals).
+//   The iOS front end (dm_wing_hud.m) draws a flapping wing layer behind
+//   the character from wingart/wing_t<tier>_<frame>.png. Overlay only:
+//   no engine sprite is touched, so other players / replays never see it.
 //   Toggle: Custom page key "wings" (default on); DM_WINGS=0 forces off for tests.
 //   Notice: original system notice (dm_game_notice) with key dmWingsDrop.
 // No original save bytes are touched: the charm is a normal item the game saves itself.
@@ -78,6 +85,8 @@
 #include "dm_rift.h"
 #include "dm_unit.h"
 #include "dm_cursor_item.h"
+#include "dm_uiscreen.h"
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -376,7 +385,7 @@ static void wings_diag(uint32_t t) {
     g_diag_n++; g_diag_at = t;
     uint64_t cp = cli_player();
     char line[160];
-    snprintf(line, sizeof line, "Wings v7 S%d/%d D%d/%d V%d/%d F%d/%d L%d",
+    snprintf(line, sizeof line, "Wings v8 S%d/%d D%d/%d V%d/%d F%d/%d L%d",
              g_player ? gs(g_player, 0) : -1, cp ? gs(cp, 0) : -1,
              g_player ? gs(g_player, 2) : -1, cp ? gs(cp, 2) : -1,
              g_player ? gs(g_player, 3) : -1, cp ? gs(cp, 3) : -1,
@@ -402,6 +411,61 @@ static void wings_hover_fallback(void) {
     if (ci.id == g_hover_id) return;
     g_hover_id = ci.id;
     dm_game_notice(B, k_summary[tier]);
+}
+
+// ---- visible wings view (v8) ----
+// Active tier: highest wing charm in the inventory proper (mode 0, page 0).
+// Same container walk as rescue_scan; cheap enough every 5 ticks so moving
+// the charm to the cube drops the wings within a fifth of a second.
+static int active_tier(uint64_t G, uint64_t player) {
+    int cls = cm3_cls(G); if (cls < 0) return 0;
+    uint64_t inv = rd(player + 0x90);
+    if (!inv || *(uint32_t *)(uintptr_t)inv != 0x01020304u) return 0;
+    int best = 0;
+    for (uint64_t it = rd(inv + 0x10), k = 0; it && k < 1024; k++) {
+        uint64_t d = rd(it + 0x10); if (!d) break;
+        uint64_t next = rd(d + 0xb0);
+        int ilvl = *(int32_t *)(uintptr_t)(d + 0x38);
+        if ((int)*(uint32_t *)(uintptr_t)(it + 4) == cls && *(int32_t *)(uintptr_t)d == 4
+            && ilvl >= 91 && ilvl <= 95
+            && *(uint8_t *)(uintptr_t)(d + 0x45) == 0 && *(uint8_t *)(uintptr_t)(d + 0x46) == 0
+            && ilvl - 90 > best) best = ilvl - 90;
+        it = next;
+    }
+    return best;
+}
+static _Atomic int g_wv_seq;
+static dm_wing_view g_wv;
+static int g_wv_tier, g_wv_log_tier = -1;
+int dm_wings_view(dm_wing_view *out) {
+    for (int t = 0; t < 4; t++) {
+        uint32_t a = atomic_load(&g_wv_seq); if (a & 1) continue;
+        *out = g_wv;
+        if (atomic_load(&g_wv_seq) == a) return out->tier;
+    }
+    out->tier = 0; return 0;
+}
+static void publish_view(int tier) {
+    dm_wing_view v; memset(&v, 0, sizeof v);
+    uint64_t cp = tier ? cli_player() : 0;
+    int W = 0, H = 0;
+    uint64_t scene = cp ? rd((uint64_t)(uintptr_t)(B + DA(0x2e2a698))) : 0;
+    if (cp && scene && dm_uiscreen_ingame() && dm_screen_real(&W, &H) && W > 0 && H > 0) {
+        float f[2], hd[2];
+        int (*proj)(uint64_t, uint64_t, float *, int) = (int (*)(uint64_t, uint64_t, float *, int))(B + DA(0x90d110));
+        if (proj(scene, cp, f, 0) && proj(scene, cp, hd, 1)) {
+            v.tier = tier;
+            v.mode = (int)*(uint32_t *)(uintptr_t)(cp + 0xc);
+            v.sx = f[0] / W;
+            v.sy = (f[1] + dm_ui_proj_dy()) / H;
+            v.hy = (hd[1] + dm_ui_proj_dy()) / H;
+        }
+    }
+    atomic_fetch_add(&g_wv_seq, 1); g_wv = v; atomic_fetch_add(&g_wv_seq, 1);
+    if (v.tier != g_wv_log_tier) {
+        g_wv_log_tier = v.tier;
+        LOG("wings: view tier %d mode %d feet %.3f,%.3f head %.3f", v.tier, v.mode, v.sx, v.sy, v.hy);
+    }
 }
 static void client_scan(uint64_t G) {
     int cls = cm3_cls(G); if (cls < 0) return;
@@ -444,13 +508,14 @@ void dm_wings_tick(uint64_t G, uint64_t player, uint8_t *main_base) {
         if (gate_obs_present(OBS_TOOLTIP)) gate_obs_set(OBS_TOOLTIP, wings_tip_obs);
         LOG("wings: tooltip gate present %d", gate_obs_present(OBS_TOOLTIP));
     }
-    { const char *e = getenv("DM_WINGS"); if (e && e[0] == '0') return; }
-    if (!dm_custom_get("wings")) return;
+    { const char *e = getenv("DM_WINGS"); if (e && e[0] == '0') { publish_view(0); return; } }
+    if (!dm_custom_get("wings")) { publish_view(0); return; }
     uint32_t t = *(volatile uint32_t *)(uintptr_t)(G + 0x170);
-    if (G != g_G || t < g_last_t) { g_G = G; nE = 0; g_nfixed = 0; g_diag_n = 0; g_first_t = 0; g_hover_id = 0; }   // new run (same test as dm_kills)
+    if (G != g_G || t < g_last_t) { g_G = G; nE = 0; g_nfixed = 0; g_diag_n = 0; g_first_t = 0; g_hover_id = 0; g_wv_tier = 0; g_wv_log_tier = -1; }   // new run (same test as dm_kills)
     g_player = player;
     if (t % 25 == 0) { rescue_scan(G, player); if (g_nwing) mirror_client(player); }
-    if (t % 5 == 0) { client_scan(G); wings_hover_fallback(); }
+    if (t % 5 == 0) { client_scan(G); wings_hover_fallback(); g_wv_tier = active_tier(G, player); }
+    publish_view(g_wv_tier);
     wings_diag(t);
     g_last_t = t;
     int diff = *(uint8_t *)(uintptr_t)(G + 0x104); if (diff > 2) return;
