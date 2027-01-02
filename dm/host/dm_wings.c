@@ -73,6 +73,10 @@
 //   The iOS front end (dm_wing_hud.m) draws a flapping wing layer behind
 //   the character from wingart/wing_t<tier>_<frame>.png. Overlay only:
 //   no engine sprite is touched, so other players / replays never see it.
+//   v9: v8 never drew: active_tier read mode/page from data+0x45/0x46;
+//   the real layout (rescue_scan above, dm_runeword.c) is mode = unit+0xc,
+//   page = data+0x55, so the active tier stayed 0. Fixed; the diag notice
+//   now ends with T<active tier> F<front-end status> (dm_wings_front_status).
 //   Toggle: Custom page key "wings" (default on); DM_WINGS=0 forces off for tests.
 //   Notice: original system notice (dm_game_notice) with key dmWingsDrop.
 // No original save bytes are touched: the charm is a normal item the game saves itself.
@@ -378,6 +382,8 @@ static void mirror_client(uint64_t player) {
         if (d) ss(cp, st, gsb(cp, st) + d);
     }
 }
+static int g_wv_tier; static _Atomic int g_front_status;
+void dm_wings_front_status(int code) { atomic_store(&g_front_status, code); }
 static void wings_diag(uint32_t t) {
     if (!g_first_t) g_first_t = t;
     if (g_diag_n >= 8 || t - g_first_t < 25) return;
@@ -385,12 +391,12 @@ static void wings_diag(uint32_t t) {
     g_diag_n++; g_diag_at = t;
     uint64_t cp = cli_player();
     char line[160];
-    snprintf(line, sizeof line, "Wings v8 S%d/%d D%d/%d V%d/%d F%d/%d L%d",
+    snprintf(line, sizeof line, "Wings v9 S%d/%d D%d/%d V%d/%d F%d/%d L%d T%d F%d",
              g_player ? gs(g_player, 0) : -1, cp ? gs(cp, 0) : -1,
              g_player ? gs(g_player, 2) : -1, cp ? gs(cp, 2) : -1,
              g_player ? gs(g_player, 3) : -1, cp ? gs(cp, 3) : -1,
              g_player ? gs(g_player, 39) : -1, cp ? gs(cp, 39) : -1,
-             cp ? gs(cp, 7) >> 8 : -1);
+             cp ? gs(cp, 7) >> 8 : -1, g_wv_tier, atomic_load(&g_front_status));
     dm_game_notice(B, line);
     LOG("wings: %s (known charms %d, tip %d/%d st%d)", line, g_nwing, g_tip_hit, g_tip_calls, g_tip_stage);
 }
@@ -428,7 +434,7 @@ static int active_tier(uint64_t G, uint64_t player) {
         int ilvl = *(int32_t *)(uintptr_t)(d + 0x38);
         if ((int)*(uint32_t *)(uintptr_t)(it + 4) == cls && *(int32_t *)(uintptr_t)d == 4
             && ilvl >= 91 && ilvl <= 95
-            && *(uint8_t *)(uintptr_t)(d + 0x45) == 0 && *(uint8_t *)(uintptr_t)(d + 0x46) == 0
+            && *(uint32_t *)(uintptr_t)(it + 0xc) == 0 && *(uint8_t *)(uintptr_t)(d + 0x55) == 0   // mode 0, page 0 = inventory (v9 fix)
             && ilvl - 90 > best) best = ilvl - 90;
         it = next;
     }
@@ -436,7 +442,7 @@ static int active_tier(uint64_t G, uint64_t player) {
 }
 static _Atomic int g_wv_seq;
 static dm_wing_view g_wv;
-static int g_wv_tier, g_wv_log_tier = -1;
+static int g_wv_log_tier = -1;
 int dm_wings_view(dm_wing_view *out) {
     for (int t = 0; t < 4; t++) {
         uint32_t a = atomic_load(&g_wv_seq); if (a & 1) continue;

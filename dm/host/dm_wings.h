@@ -1,5 +1,5 @@
 // Wings: act bosses / super uniques drop a Grand Charm carrying wing stats.
-// The charm is the carrier; v8 draws the visible wings in the iOS front end
+// The charm is the carrier; v8/v9 draws the visible wings in the iOS front end
 // (dm/ios/Sources/dm_wing_hud.m) while a wing charm sits in the inventory.
 #pragma once
 #include <stdint.h>
@@ -14,3 +14,6 @@ void dm_wings_tick(uint64_t game, uint64_t player, uint8_t *main_base);   // ser
 //   hy:    player head y, same normalization (sy - hy = character height)
 typedef struct { int tier, mode; float sx, sy, hy; } dm_wing_view;
 int dm_wings_view(dm_wing_view *out);   // returns tier (0 = draw nothing)
+void dm_wings_front_status(int code);   // front end reports back for the diag notice:
+                                        // 0 never called, 1 art missing, 2 showing,
+                                        // 3 tier 0, 4 bad coords/map, 5 panel hidden
