@@ -391,7 +391,7 @@ static void wings_diag(uint32_t t) {
     g_diag_n++; g_diag_at = t;
     uint64_t cp = cli_player();
     char line[160];
-    snprintf(line, sizeof line, "Wings v9 S%d/%d D%d/%d V%d/%d F%d/%d L%d T%d F%d",
+    snprintf(line, sizeof line, "Wings v10 S%d/%d D%d/%d V%d/%d F%d/%d L%d T%d F%d",
              g_player ? gs(g_player, 0) : -1, cp ? gs(cp, 0) : -1,
              g_player ? gs(g_player, 2) : -1, cp ? gs(cp, 2) : -1,
              g_player ? gs(g_player, 3) : -1, cp ? gs(cp, 3) : -1,
