@@ -54,6 +54,18 @@
 //   and client player, which runs the original totals recompute
 //   (0x5bc1f0 -> 0x5bbcd0), and the diagnostic notice reports server /
 //   client totals: "Wings v6 S<srv>/<cli> D.. V.. F.. L<client life>".
+//   v7: measured S41/36 D47/42 V73/63 F71/66 with the charm in inventory
+//   and 36/42/63/66 on both sides with it in the cube: the server totals
+//   are fully right, only the client display totals lack the wing stats
+//   (its equipment snapshot never picks up the stamped entries). So the
+//   tick mirrors the server-client total difference for every wing stat
+//   into the client player's base entries every 25 ticks; primary stats
+//   first, then derived ones (life/mana/AR/defense) by the remaining
+//   difference, so formula effects are not double-counted. Moving the
+//   charm to the cube drops the server totals and the mirror subtracts
+//   back out. Client base entries are never saved. Tooltip lines are
+//   also appended in reverse now: the widget draws the appended block
+//   bottom-up, so this displays Wing Tier first.
 //   Toggle: Custom page key "wings" (default on); DM_WINGS=0 forces off for tests.
 //   Notice: original system notice (dm_game_notice) with key dmWingsDrop.
 // No original save bytes are touched: the charm is a normal item the game saves itself.
@@ -211,8 +223,8 @@ void dm_wings_tooltip(const uint64_t *regs) {
         if (!tier) { g_tip_stage = 3; return; }
     }
     static char buf[2048];
-    int n = snprintf(buf, sizeof buf, "%s\n\xee\x81\xbe" "4Wing Tier %d", txt, tier);
-    for (int i = 0; i < k_tier[tier].n && n > 0 && n < (int)sizeof buf - 96; i++) {
+    int n = snprintf(buf, sizeof buf, "%s", txt);
+    for (int i = k_tier[tier].n - 1; i >= 0 && n > 0 && n < (int)sizeof buf - 96; i--) {
         int st = k_tier[tier].s[i].stat, v = k_tier[tier].s[i].val;
         if (st == 7 || st == 9) v >>= 8;   // life/mana fixed point
         for (unsigned j = 0; j < sizeof k_line / sizeof *k_line; j++)
@@ -222,6 +234,8 @@ void dm_wings_tooltip(const uint64_t *regs) {
                 break;
             }
     }
+    if (n > 0 && n < (int)sizeof buf - 32)
+        n += snprintf(buf + n, sizeof buf - n, "\n\xee\x81\xbe" "4Wing Tier %d", tier);
     if (n > 0 && n < (int)sizeof buf) {
         ((uint64_t *)(uintptr_t)regs)[slot] = (uint64_t)(uintptr_t)buf;
         g_tip_hit++; g_tip_stage = 4;
@@ -339,13 +353,21 @@ static uint64_t g_player;
 static uint64_t cli_player(void) {
     return ((uint64_t (*)(uint32_t))(B + DA(0x45f9d0)))(*(uint32_t *)(B + DA(0x2d20e4c)));
 }
-// Force the original totals recompute on a unit by rewriting its base
-// Strength entry with its own value (0x5bc1f0 recomputes totals after
-// the write). Guarded: only when a sane base entry is readable.
-static void refresh_totals(uint64_t u) {
-    if (!u) return;
-    int base = gsb(u, 0);
-    if (base > 0 && base < 10000) ss(u, 0, base);
+// Mirror server totals into the client player's base entries (v7, see
+// header). Primary stats first; derived stats by remaining difference.
+static void mirror_client(uint64_t player) {
+    uint64_t cp = cli_player();
+    if (!player || !cp || cp == player) return;
+    static const int pri[] = { 0, 1, 2, 3, 25, 39, 41, 43, 45, 78, 79, 93, 96, 99, 102, 105 };
+    static const int der[] = { 7, 9, 19, 31 };
+    for (unsigned i = 0; i < sizeof pri / sizeof *pri; i++) {
+        int st = pri[i], d = gs(player, st) - gs(cp, st);
+        if (d) ss(cp, st, gsb(cp, st) + d);
+    }
+    for (unsigned i = 0; i < sizeof der / sizeof *der; i++) {
+        int st = der[i], d = gs(player, st) - gs(cp, st);
+        if (d) ss(cp, st, gsb(cp, st) + d);
+    }
 }
 static void wings_diag(uint32_t t) {
     if (!g_first_t) g_first_t = t;
@@ -354,7 +376,7 @@ static void wings_diag(uint32_t t) {
     g_diag_n++; g_diag_at = t;
     uint64_t cp = cli_player();
     char line[160];
-    snprintf(line, sizeof line, "Wings v6 S%d/%d D%d/%d V%d/%d F%d/%d L%d",
+    snprintf(line, sizeof line, "Wings v7 S%d/%d D%d/%d V%d/%d F%d/%d L%d",
              g_player ? gs(g_player, 0) : -1, cp ? gs(cp, 0) : -1,
              g_player ? gs(g_player, 2) : -1, cp ? gs(cp, 2) : -1,
              g_player ? gs(g_player, 3) : -1, cp ? gs(cp, 3) : -1,
@@ -427,7 +449,7 @@ void dm_wings_tick(uint64_t G, uint64_t player, uint8_t *main_base) {
     uint32_t t = *(volatile uint32_t *)(uintptr_t)(G + 0x170);
     if (G != g_G || t < g_last_t) { g_G = G; nE = 0; g_nfixed = 0; g_diag_n = 0; g_first_t = 0; g_hover_id = 0; }   // new run (same test as dm_kills)
     g_player = player;
-    if (t % 25 == 0) { rescue_scan(G, player); if (g_nwing) { refresh_totals(player); refresh_totals(cli_player()); } }
+    if (t % 25 == 0) { rescue_scan(G, player); if (g_nwing) mirror_client(player); }
     if (t % 5 == 0) { client_scan(G); wings_hover_fallback(); }
     wings_diag(t);
     g_last_t = t;
