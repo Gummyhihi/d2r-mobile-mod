@@ -1,4 +1,4 @@
-// Visible wings (Wings v8, fixed v9). One CALayer inserted at the back
+// Visible wings (Wings v8, fixed v9/v10). One CALayer inserted at the back
 // of the info view (index 0, zPosition 0: a negative zPosition can sink
 // it behind the Metal drawable), above the game picture. The host
 // publishes tier + player feet/head (normalized) at server-tick rate
@@ -98,3 +98,50 @@ void dm_wing_hud_draw(UIView *host, CGRect wr, BOOL hide) {
     dm_wings_front_status(2);
     [CATransaction commit];
 }
+
+// ---- v10 self-drive ----
+// v9 on device reported F0 (front end never called the draw): either
+// front_ios.m in the repo still lacks the dm_wing_hud_draw call or the
+// hud file was stale. So the hud now drives itself: +load starts a
+// display link, finds the DmMetalView in the window, and draws into it
+// (layer at index 0 = above the Metal picture, below the touch/info
+// subviews). Panel-open / out-of-run hiding comes from the host
+// (dm_uiscreen_panel / dm_uiscreen_ingame). If front_ios also calls
+// dm_wing_hud_draw, both paths share the same static layer harmlessly.
+void dm_wings_front_status(int code);
+int dm_uiscreen_panel(void);
+int dm_uiscreen_ingame(void);
+@interface DmWingDriver : NSObject
+@end
+@implementation DmWingDriver
++ (void)load {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        static DmWingDriver *d;
+        d = [DmWingDriver new];
+        CADisplayLink *l = [CADisplayLink displayLinkWithTarget:d selector:@selector(tick:)];
+        [l addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+        NSLog(@"[wings] v10 self-drive on");
+    });
+}
+- (UIView *)findGameView:(UIView *)v {
+    if ([NSStringFromClass(v.class) containsString:@"DmMetalView"]) return v;
+    for (UIView *sub in v.subviews) {
+        UIView *r = [self findGameView:sub];
+        if (r) return r;
+    }
+    return nil;
+}
+- (void)tick:(CADisplayLink *)l {
+    UIWindow *win = nil;
+    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+        if (![sc isKindOfClass:UIWindowScene.class]) continue;
+        for (UIWindow *w in ((UIWindowScene *)sc).windows)
+            if (w.isKeyWindow) win = w;
+        if (!win) win = ((UIWindowScene *)sc).windows.firstObject;
+    }
+    if (!win) return;
+    UIView *game = [self findGameView:win];
+    if (!game) { dm_wings_front_status(6); return; }   // F6 = game view not found
+    dm_wing_hud_draw(game, game.bounds, dm_uiscreen_panel() || !dm_uiscreen_ingame());
+}
+@end
