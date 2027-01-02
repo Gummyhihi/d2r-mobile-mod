@@ -1,5 +1,6 @@
-// Visible wings (Wings v8). One CALayer on the info view, behind the map
-// goal / rift layers (zPosition -1), above the game picture. The host
+// Visible wings (Wings v8, fixed v9). One CALayer inserted at the back
+// of the info view (index 0, zPosition 0: a negative zPosition can sink
+// it behind the Metal drawable), above the game picture. The host
 // publishes tier + player feet/head (normalized) at server-tick rate
 // (25 Hz); here the position is smoothed per display frame so the wings
 // do not step while walking. Flap: 3 frames (open / half / folded) cycled
@@ -20,9 +21,11 @@ static UIImage *wing_img(int tier, int frame) {
     if (tier < 1 || tier > 5 || frame < 0 || frame > 2) return nil;
     if (!tried[tier][frame]) {
         tried[tier][frame] = 1;
-        NSString *p = [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:
-                       [NSString stringWithFormat:@"wingart/wing_t%d_%d.png", tier, frame]];
-        img[tier][frame] = [UIImage imageWithContentsOfFile:p];
+        NSString *name = [NSString stringWithFormat:@"wing_t%d_%d", tier, frame];
+        NSString *p = [NSBundle.mainBundle pathForResource:name ofType:@"png" inDirectory:@"wingart"]
+            ?: [NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"wingart/%@.png", name]];
+        img[tier][frame] = p ? [UIImage imageWithContentsOfFile:p] : nil;
         NSLog(@"[wings] art t%d f%d %@", tier, frame, img[tier][frame] ? @"ok" : @"MISSING");
     }
     return img[tier][frame];
@@ -42,16 +45,15 @@ void dm_wing_hud_draw(UIView *host, CGRect wr, BOOL hide) {
         layer = [CALayer layer];
         layer.contentsGravity = kCAGravityResizeAspect;
         layer.hidden = YES;
-        layer.zPosition = -1;
         layer.opacity = 0.97;
         layer.shadowColor = UIColor.blackColor.CGColor;
         layer.shadowOffset = CGSizeMake(0, 2);
         layer.shadowRadius = 3;
         layer.shadowOpacity = 0.55;
-        [host.layer addSublayer:layer];
+        [host.layer insertSublayer:layer atIndex:0];
     }
-    if (layer.superlayer != host.layer) [host.layer addSublayer:layer];
-    if (!show) { layer.hidden = YES; curTier = 0; [CATransaction commit]; return; }
+    if (layer.superlayer != host.layer) [host.layer insertSublayer:layer atIndex:0];
+    if (!show) { dm_wings_front_status(hide ? 5 : tier < 1 ? 3 : 4); layer.hidden = YES; curTier = 0; [CATransaction commit]; return; }
 
     double now = CACurrentMediaTime();
     int mode = v.mode;
@@ -69,7 +71,7 @@ void dm_wing_hud_draw(UIView *host, CGRect wr, BOOL hide) {
         bob = (CGFloat)sin(now * 1.6) * wr.size.height * 0.004;
     }
     UIImage *im = wing_img(tier, frame);
-    if (!im) { layer.hidden = YES; [CATransaction commit]; return; }
+    if (!im) { dm_wings_front_status(1); layer.hidden = YES; [CATransaction commit]; return; }
 
     CGFloat charH = (v.sy - v.hy) * wr.size.height;
     if (charH < wr.size.height * 0.04 || charH > wr.size.height * 0.40)
@@ -93,5 +95,6 @@ void dm_wing_hud_draw(UIView *host, CGRect wr, BOOL hide) {
     layer.contents = (id)im.CGImage;
     layer.frame = CGRectMake(cur.x - curW / 2, cur.y, curW, wingH);
     layer.hidden = NO;
+    dm_wings_front_status(2);
     [CATransaction commit];
 }
